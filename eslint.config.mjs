@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Prisma generatsiya qilgan klient — tahrirlanmaydi, lint ham qilinmaydi.
+    "src/generated/**",
   ]),
 ]);
 

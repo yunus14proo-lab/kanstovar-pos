@@ -39,3 +39,17 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+/src/generated/prisma
+
+# Prisma generatsiya qilgan klient (npm install / db:generate qayta yaratadi)
+
+# Muhit o'zgaruvchilari
+.env
+.env*.local
+!.env.example
+!.env.local.example
+
+# Lokal o'rnatish
+/backups/
+/logs/

@@ -1,0 +1,323 @@
+// Yunu POS — ma'lumotlar bazasi sxemasi
+// Prisma ORM 7 + PostgreSQL (driver adapter: @prisma/adapter-pg)
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Enumlar
+// ---------------------------------------------------------------------------
+
+/// Tovar o'lchov turi: dona yoki pachka/blok
+enum UnitType {
+  PIECE
+  PACK
+}
+
+/// Ombor harakati turi
+enum MovementType {
+  PURCHASE
+  SALE
+  RETURN
+  ADJUSTMENT
+}
+
+/// To'lov turi
+enum PaymentType {
+  CASH
+  CARD
+  DEBT
+  MIXED
+}
+
+/// Qarz tranzaksiyasi turi
+enum DebtTransactionType {
+  DEBT_ADDED
+  PAYMENT
+  /// Tovar qaytarilgani uchun qarz kamaytirildi (pul to'lovi emas)
+  RETURN
+}
+
+/// Chek qog'ozi kengligi (DB da "58mm" / "80mm" ko'rinishida saqlanadi)
+enum ReceiptWidth {
+  MM_58 @map("58mm")
+  MM_80 @map("80mm")
+}
+
+/// Xodim roli
+enum UserRole {
+  ADMIN
+  CASHIER
+}
+
+// ---------------------------------------------------------------------------
+// Tovarlar
+// ---------------------------------------------------------------------------
+
+model Product {
+  id            String   @id @default(cuid())
+  name          String   @db.VarChar(200)
+  /// EAN-13. Ichki kodlar "200" prefiksi bilan generatsiya qilinadi.
+  barcode       String   @unique @db.VarChar(32)
+  category      String   @db.VarChar(100)
+  costPrice     Decimal  @db.Decimal(14, 2)
+  sellPrice     Decimal  @db.Decimal(14, 2)
+  stockQty      Int      @default(0)
+  minStockAlert Int      @default(5)
+  unitType      UnitType @default(PIECE)
+  packSize      Int      @default(1)
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  movements   StockMovement[]
+  saleItems   SaleItem[]
+  returnItems ReturnItem[]
+
+  @@index([category])
+  @@index([name])
+  @@index([isActive, category])
+  @@index([stockQty])
+  @@map("products")
+}
+
+// ---------------------------------------------------------------------------
+// Ombor harakatlari (kirim / chiqim / qaytarish / korrektirovka)
+// ---------------------------------------------------------------------------
+
+model StockMovement {
+  id        String       @id @default(cuid())
+  productId String
+  type      MovementType
+  /// Musbat = kirim, manfiy = chiqim
+  quantity  Int
+  unitCost  Decimal      @db.Decimal(14, 2)
+  note      String?      @db.VarChar(500)
+  createdAt DateTime     @default(now())
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([productId, createdAt])
+  @@index([type, createdAt])
+  @@index([createdAt])
+  @@map("stock_movements")
+}
+
+// ---------------------------------------------------------------------------
+// Sotuvlar
+// ---------------------------------------------------------------------------
+
+model Sale {
+  id            String      @id @default(cuid())
+  receiptNumber Int         @unique @default(autoincrement())
+  totalAmount   Decimal     @db.Decimal(14, 2)
+  discount      Decimal     @default(0) @db.Decimal(14, 2)
+  finalAmount   Decimal     @db.Decimal(14, 2)
+  totalProfit   Decimal     @db.Decimal(14, 2)
+  paymentType   PaymentType
+  /// MIXED to'lov uchun taqsimot (CASH/CARD/DEBT da ham to'ldiriladi)
+  paidCash      Decimal     @default(0) @db.Decimal(14, 2)
+  paidCard      Decimal     @default(0) @db.Decimal(14, 2)
+  paidDebt      Decimal     @default(0) @db.Decimal(14, 2)
+  customerId    String?
+  /// Sotuvni bajargan kassir. Eski cheklar va avtomatik yozuvlar uchun null
+  /// bo'lishi mumkin; 2-bosqichda autentifikatsiya sessiyasidan olinadi.
+  userId        String?
+  note          String?     @db.VarChar(500)
+  createdAt     DateTime    @default(now())
+
+  customer         Customer?         @relation(fields: [customerId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  user             User?             @relation(fields: [userId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  items            SaleItem[]
+  debtTransactions DebtTransaction[]
+  returns          Return[]
+
+  @@index([createdAt])
+  @@index([customerId, createdAt])
+  @@index([paymentType, createdAt])
+  @@index([userId, createdAt])
+  @@map("sales")
+}
+
+model SaleItem {
+  id        String  @id @default(cuid())
+  saleId    String
+  productId String
+  quantity  Int
+  unitPrice Decimal @db.Decimal(14, 2)
+  unitCost  Decimal @db.Decimal(14, 2)
+  subtotal  Decimal @db.Decimal(14, 2)
+
+  sale        Sale         @relation(fields: [saleId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  product     Product      @relation(fields: [productId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  returnItems ReturnItem[]
+
+  @@index([saleId])
+  @@index([productId])
+  @@map("sale_items")
+}
+
+// ---------------------------------------------------------------------------
+// Qaytarish (vozvrat)
+// ---------------------------------------------------------------------------
+
+/// Bitta chek bo'yicha bitta qaytarish amali (qisman yoki to'liq).
+/// Asl chek o'zgartirilmaydi - hisobotlar qaytarishni o'z sanasida ayiradi.
+model Return {
+  id           String   @id @default(cuid())
+  returnNumber Int      @unique @default(autoincrement())
+  saleId       String
+  /// Qaytarishni qabul qilgan xodim
+  userId       String?
+  /// Mijozga qaytarilgan umumiy qiymat (chegirma hisobga olingan)
+  totalAmount  Decimal  @db.Decimal(14, 2)
+  /// Qaytarilgan summaning taqsimoti: totalAmount = cash + card + debt
+  refundCash   Decimal  @default(0) @db.Decimal(14, 2)
+  refundCard   Decimal  @default(0) @db.Decimal(14, 2)
+  refundDebt   Decimal  @default(0) @db.Decimal(14, 2)
+  /// Foydadan ayiriladigan qism (totalAmount - qaytgan tovar tannarxi)
+  totalProfit  Decimal  @db.Decimal(14, 2)
+  note         String?  @db.VarChar(500)
+  createdAt    DateTime @default(now())
+
+  sale  Sale         @relation(fields: [saleId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  user  User?        @relation(fields: [userId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  items ReturnItem[]
+
+  @@index([saleId])
+  @@index([createdAt])
+  @@index([userId, createdAt])
+  @@map("returns")
+}
+
+model ReturnItem {
+  id         String  @id @default(cuid())
+  returnId   String
+  saleItemId String
+  productId  String
+  quantity   Int
+  /// Shu qator uchun qaytarilgan summa (chegirma ulushi ayirilgan)
+  amount     Decimal @db.Decimal(14, 2)
+  unitCost   Decimal @db.Decimal(14, 2)
+
+  return   Return   @relation(fields: [returnId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  saleItem SaleItem @relation(fields: [saleItemId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  product  Product  @relation(fields: [productId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([returnId])
+  @@index([saleItemId])
+  @@index([productId])
+  @@map("return_items")
+}
+
+// ---------------------------------------------------------------------------
+// Mijozlar va qarzlar
+// ---------------------------------------------------------------------------
+
+model Customer {
+  id        String   @id @default(cuid())
+  fullName  String   @db.VarChar(200)
+  phone     String   @db.VarChar(32)
+  totalDebt Decimal  @default(0) @db.Decimal(14, 2)
+  notes     String?  @db.VarChar(1000)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  sales            Sale[]
+  debtTransactions DebtTransaction[]
+
+  @@index([phone])
+  @@index([fullName])
+  @@index([totalDebt])
+  @@map("customers")
+}
+
+model DebtTransaction {
+  id         String              @id @default(cuid())
+  customerId String
+  saleId     String?
+  type       DebtTransactionType
+  amount     Decimal             @db.Decimal(14, 2)
+  note       String?             @db.VarChar(500)
+  createdAt  DateTime            @default(now())
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  sale     Sale?    @relation(fields: [saleId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@index([customerId, createdAt])
+  @@index([saleId])
+  @@index([type, createdAt])
+  @@map("debt_transactions")
+}
+
+// ---------------------------------------------------------------------------
+// Do'kon sozlamalari (singleton: id = "default")
+// ---------------------------------------------------------------------------
+
+model StoreSettings {
+  id            String  @id @default("default")
+  storeName     String  @default("Kanstovar") @db.VarChar(200)
+  address       String? @db.VarChar(300)
+  phone         String? @db.VarChar(32)
+  /// Chek tagidagi matn, masalan "Xaridingiz uchun rahmat!"
+  receiptFooter String? @db.VarChar(500)
+  /// Valyuta belgisi/nomi - chek va interfeysda ishlatiladi
+  currency      String  @default("so'm") @db.VarChar(16)
+
+  receiptWidth     ReceiptWidth @default(MM_58)
+  telegramBotToken String?      @db.VarChar(200)
+  telegramChatId   String?      @db.VarChar(64)
+
+  /// Omborda tovar yetmasa ham sotishga ruxsat berish
+  allowNegativeStock Boolean @default(false)
+
+  // --- Kechki Telegram hisoboti ---
+
+  /// Avtomatik kechki hisobot yoqilganmi
+  autoReportEnabled  Boolean @default(false)
+  /// Yuborish vaqti (do'kon vaqt mintaqasida). 22:00-23:59 oralig'i.
+  autoReportHour     Int     @default(23)
+  autoReportMinute   Int     @default(0)
+  /// Do'kon vaqt mintaqasi - "bugun" qachon tugashini shu belgilaydi.
+  /// Server UTC da ishlashi mumkin, shuning uchun alohida saqlanadi.
+  timezone           String  @default("Asia/Tashkent") @db.VarChar(64)
+  /// Avtomatik hisobot oxirgi marta qaysi kun uchun yuborilgani ("YYYY-MM-DD",
+  /// do'kon vaqtida). Kunni "band qilish" uchun ishlatiladi - shu sababli
+  /// server qayta ishga tushsa ham bir kunda ikki marta yuborilmaydi.
+  lastAutoReportDate String? @db.VarChar(10)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("store_settings")
+}
+
+// ---------------------------------------------------------------------------
+// Xodimlar (kassada PIN-kod bilan kirish)
+// ---------------------------------------------------------------------------
+
+model User {
+  id        String   @id @default(cuid())
+  name      String   @db.VarChar(100)
+  /// 4 xonali PIN. Do'kon ichida unikal - kassada shu kod bilan kiriladi.
+  /// DIQQAT: hozir ochiq matnda saqlanadi. Ishlab chiqarishga chiqishdan
+  /// oldin HMAC-hash ga o'tkazish tavsiya etiladi (unique indeks saqlanadi).
+  pinCode   String   @unique @db.VarChar(4)
+  role      UserRole @default(CASHIER)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  sales   Sale[]
+  returns Return[]
+
+  @@index([role, isActive])
+  @@map("users")
+}
